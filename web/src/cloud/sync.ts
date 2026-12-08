@@ -58,6 +58,9 @@ export async function pushAllToCloud(): Promise<TransferCounts> {
   const session = await currentSession();
   if (!session) return empty;
   const uid = session.user.id;
+  // Merge the cloud copy before upserting so a stale viewer cannot replace
+  // newer activity totals or nonzero heart-rate samples from another device.
+  await pullAllFromCloud();
   const data = await loadAll();
 
   const results = await Promise.all([
