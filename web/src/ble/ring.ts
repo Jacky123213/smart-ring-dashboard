@@ -58,6 +58,7 @@ export interface RingLike {
   readonly name: string;
   readonly connected: boolean;
   disconnect(): void;
+  beginSync?(): void;
   setTime(): Promise<void>;
   getBattery(): Promise<BatteryInfo>;
   ensureHrLogging(intervalMinutes?: number): Promise<void>;
@@ -134,7 +135,7 @@ export class RingClient implements RingLike {
       this.log("info", "Ring disconnected");
       this.failAllPending(new Error("disconnected"));
       this.events.onDisconnect?.();
-    });
+    }, { once: true });
 
     const serviceV1 = await gatt.getPrimaryService(SERVICE_V1);
     this.writeChar = await serviceV1.getCharacteristic(CHAR_WRITE);

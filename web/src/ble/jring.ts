@@ -87,6 +87,12 @@ export class JringClient implements RingLike {
 
   /** Ring RTC offset from UTC in seconds — latched when we send 0x01. */
   private clockOffsetSec = 0;
+  private writeQueue: Promise<void> = Promise.resolve();
+  private notifyChar: BluetoothRemoteGATTCharacteristic | null = null;
+  private readonly onNotify = (e: Event) => {
+    const dv = (e.target as BluetoothRemoteGATTCharacteristic).value;
+    if (dv) this.handleFrame(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength));
+  };
   private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   private realtimeKind: RealtimeKind | null = null;
 
@@ -131,7 +137,7 @@ export class JringClient implements RingLike {
       this.log("info", "Ring disconnected");
       this.teardown();
       this.events.onDisconnect?.();
-    });
+    }, { once: true });
 
     // Some Web Bluetooth implementations (Bluefy on iOS) are picky about UUID
     // form — try the canonical 128-bit string, fall back to the 16-bit alias.
@@ -158,10 +164,8 @@ export class JringClient implements RingLike {
     this.writeChar = await getChar(service, JRING_WRITE, 0x33f3);
     const notify = await getChar(service, JRING_NOTIFY, 0x33f4);
     await notify.startNotifications();
-    notify.addEventListener("characteristicvaluechanged", (e) => {
-      const dv = (e.target as BluetoothRemoteGATTCharacteristic).value!;
-      this.handleFrame(new Uint8Array(dv.buffer, dv.byteOffset, dv.byteLength));
-    });
+    this.notifyChar = notify;
+    notify.addEventListener("characteristicvaluechanged", this.onNotify);
 
     try {
       const batteryService = await getService(BATTERY_SERVICE, 0x180f);
@@ -181,7 +185,7 @@ export class JringClient implements RingLike {
     // Keepalive defeats the ring's ~20s idle disconnect.
     this.keepaliveTimer = setInterval(() => {
       this.write(frame([JCMD.KEEPALIVE])).catch(() => {});
-    }, 10_000);
+    }, 8_000);
 
     this.log("info", `Connected to ${this.name} (Jring/56ff protocol)`);
   }
@@ -192,6 +196,13 @@ export class JringClient implements RingLike {
       this.keepaliveTimer = null;
     }
     this.realtimeKind = null;
+    this.notifyChar?.removeEventListener("characteristicvaluechanged", this.onNotify);
+    this.notifyChar = null;
+    this.finishHistory();
+  }
+
+  beginSync(): void {
+    this.historyPromise = null;
   }
 
   disconnect(): void {
@@ -206,10 +217,13 @@ export class JringClient implements RingLike {
   }
 
   private async write(packet: Uint8Array): Promise<void> {
-    if (!this.writeChar) throw new Error("not connected");
-    this.log("tx", hex(packet));
-    // Serialized with-response writes, matching the vendor app's queue.
-    await this.writeChar.writeValueWithResponse(packet.buffer as ArrayBuffer);
+    const job = this.writeQueue.then(async () => {
+      if (!this.writeChar || !this.connected) throw new Error("not connected");
+      this.log("tx", hex(packet));
+      await this.writeChar.writeValueWithResponse(packet.buffer as ArrayBuffer);
+    });
+    this.writeQueue = job.catch(() => {});
+    await job;
   }
 
   /** Ring-stamped local wall-clock epoch (seconds) → epoch millis. */
@@ -421,7 +435,7 @@ export class JringClient implements RingLike {
     this.historyResolve = null;
   }
 
-  /** Run the history sync once per session; sleep + HR share the same stream. */
+  /** Run once per sync; sleep + HR share the same stream. */
   private collectHistory(): Promise<HistoryData> {
     this.historyPromise ??= (async () => {
       const collector = this.ensureHistoryStore();
@@ -436,7 +450,9 @@ export class JringClient implements RingLike {
       await this.write(frame([JCMD.HISTORY_MEASUREMENT]));
       this.bumpHistoryQuiet();
       await done;
+      this.finishHistory();
       this.historyCollector = null;
+      if (!this.connected) throw new Error("Ring disconnected during history sync");
       this.log(
         "info",
         `History sync done: ${collector.minuteHr.size} HR minutes, ${collector.sleepMinutes.size} sleep minutes`,

@@ -65,6 +65,20 @@ import {
 
 const DAYS_TO_SYNC = 7;
 
+function numberSetting(key: string, fallback: number, allowed: number[]): number {
+  try {
+    const stored = localStorage.getItem(key);
+    const value = stored === null ? fallback : Number(stored);
+    return allowed.includes(value) ? value : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function flagSetting(key: string): boolean {
+  try { return localStorage.getItem(key) !== "false"; } catch { return true; }
+}
+
 type TabKey = "today" | "trends" | "settings";
 
 const TABS: { key: TabKey; label: string }[] = [
@@ -288,21 +302,29 @@ export default function App() {
   const [granted, setGranted] = useState<BluetoothDevice[]>([]);
 
   // Automatic measurement settings (persisted per device)
-  const [hrIntervalMin, setHrIntervalMin] = useState(() => {
+  // v2 settings adopt the new requested defaults without touching historical data.
+  const [hrIntervalMin, setHrIntervalMin] = useState(() => numberSetting("autoHrMinV2", 5, [5, 10, 15, 30, 60, 120]));
+  const [spo2IntervalH, setSpo2IntervalH] = useState(() => numberSetting("autoSpo2HV2", 0.5, [0, 0.25, 0.5, 1, 2, 4]));
+  const [syncInterval, setSyncInterval] = useState(() => numberSetting("ringSyncMin", 60, [0, 15, 30, 60, 120]));
+  const [cloudInterval, setCloudInterval] = useState(() => numberSetting("cloudRefreshMin", 1, [0, 1, 5, 15]));
+  const [syncOnConnect, setSyncOnConnect] = useState(() => flagSetting("syncOnConnect"));
+  const [autoReconnect, setAutoReconnect] = useState(() => flagSetting("autoReconnect"));
+  const [batteryPolling, setBatteryPolling] = useState(() => flagSetting("batteryPolling"));
+  const [connecting, setConnecting] = useState(false);
+  const [reconnectWanted, setReconnectWanted] = useState(false);
+  const lastDeviceRef = useRef<BluetoothDevice | null>(null);
+  const connectingRef = useRef(false);
+  const connectionId = useRef(0);
+  const cloudBusyRef = useRef(false);
+  useEffect(() => {
     try {
-      return Number(localStorage.getItem("autoHrMin")) || 60;
-    } catch {
-      return 60;
-    }
-  });
-  const [spo2IntervalH, setSpo2IntervalH] = useState(() => {
-    try {
-      const v = localStorage.getItem("autoSpo2H");
-      return v === null ? 2 : Number(v);
-    } catch {
-      return 2;
-    }
-  });
+      localStorage.setItem("ringSyncMin", String(syncInterval));
+      localStorage.setItem("cloudRefreshMin", String(cloudInterval));
+      localStorage.setItem("syncOnConnect", String(syncOnConnect));
+      localStorage.setItem("autoReconnect", String(autoReconnect));
+      localStorage.setItem("batteryPolling", String(batteryPolling));
+    } catch { /* storage unavailable */ }
+  }, [syncInterval, cloudInterval, syncOnConnect, autoReconnect, batteryPolling]);
   const [autoMeasureStatus, setAutoMeasureStatus] = useState<string | null>(null);
   const busyRef = useRef(false);
 
@@ -338,6 +360,8 @@ export default function App() {
   const [cloudStatus, setCloudStatus] = useState<string | null>(null);
 
   const cloudBackup = useCallback(async () => {
+    if (cloudBusyRef.current) return;
+    cloudBusyRef.current = true;
     setCloudStatus("Backing up…");
     try {
       const sent = totalRecords(await pushAllToCloud());
@@ -348,10 +372,14 @@ export default function App() {
       );
     } catch (err) {
       setCloudStatus(String(err instanceof Error ? err.message : err));
+    } finally {
+      cloudBusyRef.current = false;
     }
   }, []);
 
   const cloudRestore = useCallback(async () => {
+    if (cloudBusyRef.current) return;
+    cloudBusyRef.current = true;
     setCloudStatus("Restoring…");
     try {
       const got = totalRecords(await pullAllFromCloud());
@@ -363,6 +391,8 @@ export default function App() {
       );
     } catch (err) {
       setCloudStatus(String(err instanceof Error ? err.message : err));
+    } finally {
+      cloudBusyRef.current = false;
     }
   }, [refreshFromDb]);
 
@@ -372,6 +402,8 @@ export default function App() {
    * an empty account.
    */
   const cloudSyncBoth = useCallback(async () => {
+    if (cloudBusyRef.current) return;
+    cloudBusyRef.current = true;
     setCloudStatus("Syncing with cloud…");
     try {
       const got = totalRecords(await pullAllFromCloud());
@@ -384,6 +416,8 @@ export default function App() {
       );
     } catch (err) {
       setCloudStatus(String(err instanceof Error ? err.message : err));
+    } finally {
+      cloudBusyRef.current = false;
     }
   }, [refreshFromDb]);
 
@@ -397,14 +431,24 @@ export default function App() {
     });
   }, [cloudSyncBoth]);
 
+  // Read-only refresh on every visible session; never push stale viewer data on a timer.
+  useEffect(() => {
+    if (!cloudEmail || cloudInterval <= 0) return;
+    const refresh = () => {
+      if (document.hidden || busyRef.current || cloudBusyRef.current || liveKindRef.current) return;
+      void cloudRestore();
+    };
+    const timer = setInterval(refresh, cloudInterval * 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [cloudEmail, cloudInterval, cloudRestore]);
+
   const events = useMemo(
     () => ({
       onLog: pushLog,
-      onDisconnect: () => {
-        setConnected(false);
-        setLiveKind(null);
-        liveKindRef.current = null;
-      },
       onRealtimeReading: (kind: RealtimeKind, value: number) => {
         if (liveKindRef.current !== kind) return;
         setLiveValue(value);
@@ -414,37 +458,64 @@ export default function App() {
     [pushLog],
   );
 
-  const connect = async (demo: boolean, device?: BluetoothDevice) => {
+  const connect = useCallback(async (demo: boolean, device?: BluetoothDevice) => {
+    if (connectingRef.current || busyRef.current) return;
+    connectingRef.current = true;
+    setConnecting(true);
     setError(null);
+    const id = ++connectionId.current;
+    const connectionEvents = {
+      ...events,
+      onDisconnect: () => {
+        if (id !== connectionId.current) return;
+        setConnected(false);
+        setLiveKind(null);
+        liveKindRef.current = null;
+        clientRef.current = null;
+        setBattery(null);
+      },
+    };
+    let client: RingLike | null = null;
     try {
       clientRef.current?.disconnect();
-      let client: RingLike;
+      clientRef.current = null;
+      setConnected(false);
       if (demo) {
-        const demoRing = new DemoRing(events);
+        setReconnectWanted(false);
+        const demoRing = new DemoRing(connectionEvents);
         await demoRing.connect();
         client = demoRing;
       } else {
-        client = await connectRing(events, device);
+        client = await connectRing(connectionEvents, device, (chosen) => {
+          lastDeviceRef.current = chosen;
+          setReconnectWanted(true);
+        });
+      }
+      const bat = await client.getBattery();
+      await client.setTime();
+      if (id !== connectionId.current || !client.connected) {
+        throw new Error("Ring disconnected during setup");
       }
       refreshGranted();
       clientRef.current = client;
       setIsDemo(demo);
-      setConnected(true);
       setRingName(client.name);
-      const bat = await client.getBattery();
       setBattery(bat);
-      await client.setTime();
+      setConnected(true);
     } catch (err) {
+      client?.disconnect();
       const message = err instanceof Error ? err.message : String(err);
-      // User closing the device chooser is not an error worth showing
-      if (!message.includes("cancelled") && !message.includes("chooser")) {
-        setError(message);
-      }
+      if (!message.includes("cancelled") && !message.includes("chooser")) setError(message);
       pushLog({ ts: Date.now(), dir: "error", text: message });
+    } finally {
+      connectingRef.current = false;
+      setConnecting(false);
     }
-  };
+  }, [events, pushLog, refreshGranted]);
 
   const disconnect = () => {
+    setReconnectWanted(false);
+    ++connectionId.current;
     clientRef.current?.disconnect();
     clientRef.current = null;
     setConnected(false);
@@ -453,6 +524,24 @@ export default function App() {
     setLiveKind(null);
     liveKindRef.current = null;
   };
+
+  // Reuse the exact BluetoothDevice returned by the original chooser.
+  // No new chooser is needed while Bluefy retains that object.
+  useEffect(() => {
+    if (connected || connecting || !autoReconnect || !reconnectWanted) return;
+    const retry = () => {
+      if (document.visibilityState !== "visible" || busyRef.current || !lastDeviceRef.current) return;
+      void connect(false, lastDeviceRef.current);
+    };
+    const timer = window.setInterval(retry, 8000);
+    const first = window.setTimeout(retry, 2500);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      clearInterval(timer);
+      clearTimeout(first);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [connected, connecting, autoReconnect, reconnectWanted, connect]);
 
   const mergeSpo2Hours = useCallback(async (hours: Spo2Hour[]) => {
     if (hours.length === 0) return;
@@ -464,9 +553,9 @@ export default function App() {
     });
   }, []);
 
-  const sync = async () => {
+  const sync = useCallback(async () => {
     const client = clientRef.current;
-    if (!client || syncing) return;
+    if (!client?.connected || busyRef.current || liveKindRef.current || cloudBusyRef.current) return;
     busyRef.current = true;
     setSyncing(true);
     setError(null);
@@ -481,7 +570,9 @@ export default function App() {
         await client.setAutoSpo2?.(true).catch(() => {});
       }
 
+      client.beginSync?.();
       for (let offset = 0; offset < DAYS_TO_SYNC; offset++) {
+        if (!client.connected || clientRef.current !== client) throw new Error("Ring disconnected during sync; retry after reconnect.");
         const date = dateKeyDaysAgo(offset);
         setSyncStatus(`Steps · ${date}…`);
         try {
@@ -559,16 +650,16 @@ export default function App() {
         pushLog({ ts: Date.now(), dir: "error", text: `sleep: ${err}` });
       }
 
+      if (!client.connected || clientRef.current !== client) throw new Error("Ring disconnected during sync; retry after reconnect.");
+      await refreshFromDb();
       const now = Date.now();
       await setLastSync(now);
       setLastSyncState(now);
       setSyncStatus(null);
 
       // Back up the fresh data to the cloud account, if signed in
-      if (cloudEmail) {
-        pushAllToCloud().catch((err) =>
-          pushLog({ ts: Date.now(), dir: "error", text: `cloud push: ${err}` }),
-        );
+      if (cloudEmail && !isDemo) {
+        await cloudBackup();
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -577,20 +668,68 @@ export default function App() {
       busyRef.current = false;
       setSyncing(false);
     }
-  };
+  }, [hrIntervalMin, spo2IntervalH, cloudEmail, isDemo, cloudBackup, pushLog, mergeSpo2Hours, refreshFromDb]);
+
+  const syncRef = useRef(sync);
+  useEffect(() => { syncRef.current = sync; }, [sync]);
+  useEffect(() => {
+    if (!connected || isDemo) return;
+    let initialPending = syncOnConnect;
+    let next = Date.now() + syncInterval * 60_000;
+    const tick = () => {
+      if (document.visibilityState !== "visible" || busyRef.current || cloudBusyRef.current || liveKindRef.current) return;
+      if (!clientRef.current?.connected) return;
+      if (initialPending || (syncInterval > 0 && Date.now() >= next)) {
+        initialPending = false;
+        next = Date.now() + syncInterval * 60_000;
+        void syncRef.current();
+      }
+    };
+    const first = setTimeout(tick, 1500);
+    const timer = setInterval(tick, 5000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearTimeout(first);
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [connected, isDemo, syncOnConnect, syncInterval]);
+
+  useEffect(() => {
+    if (!connected || isDemo || !batteryPolling) return;
+    const timer = setInterval(async () => {
+      const client = clientRef.current;
+      if (!client?.connected || busyRef.current || liveKindRef.current || document.hidden) return;
+      busyRef.current = true;
+      try {
+        const info = await client.getBattery();
+        if (clientRef.current === client && client.connected) setBattery(info);
+      } catch { /* next poll will retry */ }
+      finally { busyRef.current = false; }
+    }, 5 * 60_000);
+    return () => clearInterval(timer);
+  }, [connected, isDemo, batteryPolling]);
 
   // Persist auto-measure settings and apply them to the ring when they change
   useEffect(() => {
     try {
-      localStorage.setItem("autoHrMin", String(hrIntervalMin));
-      localStorage.setItem("autoSpo2H", String(spo2IntervalH));
+      localStorage.setItem("autoHrMinV2", String(hrIntervalMin));
+      localStorage.setItem("autoSpo2HV2", String(spo2IntervalH));
     } catch {
       // storage unavailable; settings just won't persist
     }
     const client = clientRef.current;
     if (!client || !connected) return;
-    client.ensureHrLogging(hrIntervalMin).catch(() => {});
-    client.setAutoSpo2?.(spo2IntervalH > 0).catch(() => {});
+    const apply = async () => {
+      if (busyRef.current || liveKindRef.current || !client.connected || clientRef.current !== client) return;
+      busyRef.current = true;
+      try {
+        await client.ensureHrLogging(hrIntervalMin);
+        await client.setAutoSpo2?.(spo2IntervalH > 0);
+      } catch { /* sync will retry HR configuration */ }
+      finally { busyRef.current = false; }
+    };
+    void apply();
   }, [hrIntervalMin, spo2IntervalH, connected]);
 
   // App-driven SpO2 schedule: while connected, run a spot measurement on the
@@ -599,14 +738,17 @@ export default function App() {
     if (!connected || spo2IntervalH <= 0) return;
     const timer = setInterval(async () => {
       const client = clientRef.current;
-      if (!client || busyRef.current || liveKindRef.current) return;
+      if (!client?.connected || busyRef.current || liveKindRef.current || cloudBusyRef.current || document.hidden) return;
       busyRef.current = true;
       setAutoMeasureStatus("Measuring SpO2…");
       try {
         await client.startRealtime("spo2");
         await new Promise((r) => setTimeout(r, 50_000));
         await client.stopRealtime();
+        if (!client.connected || clientRef.current !== client) return;
         await mergeSpo2Hours(await client.getSpo2());
+        await refreshFromDb();
+        if (cloudEmail && !isDemo) await cloudBackup();
         setAutoMeasureStatus(
           `Last automatic SpO2: ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`,
         );
@@ -617,11 +759,11 @@ export default function App() {
       }
     }, spo2IntervalH * 3_600_000);
     return () => clearInterval(timer);
-  }, [connected, spo2IntervalH, mergeSpo2Hours]);
+  }, [connected, spo2IntervalH, mergeSpo2Hours, cloudEmail, isDemo, cloudBackup, refreshFromDb]);
 
   const toggleLive = async (kind: RealtimeKind) => {
     const client = clientRef.current;
-    if (!client) return;
+    if (!client || busyRef.current) return;
     if (liveKind === kind) {
       liveKindRef.current = null;
       setLiveKind(null);
@@ -822,10 +964,14 @@ export default function App() {
             </>
           ) : (
             <>
-              <button className="btn primary" onClick={() => connect(false)}>
-                Connect ring
+              <button className="btn primary" onClick={() => connect(false)} disabled={connecting}>
+                {connecting ? "Connecting…" : "Connect ring"}
               </button>
-              <button className="btn" onClick={() => connect(true)}>
+              {reconnectWanted && autoReconnect && !connecting && lastDeviceRef.current && (
+                <button className="btn" onClick={() => connect(false, lastDeviceRef.current!)}>Reconnect</button>
+              )}
+              {reconnectWanted && <button className="btn" onClick={() => setReconnectWanted(false)}>Stop auto retry</button>}
+              <button className="btn" onClick={() => connect(true)} disabled={connecting}>
                 Demo mode
               </button>
             </>
@@ -859,6 +1005,9 @@ export default function App() {
         </div>
       )}
       {syncStatus && <div className="banner info">{syncStatus}</div>}
+      {!connected && reconnectWanted && autoReconnect && (
+        <div className="banner info">{connecting ? "Reconnecting to your ring…" : "Will retry the last ring while this app is open. Wake the ring briefly if it stays asleep."}</div>
+      )}
       {!connected && !hasAnyData && (
         <div className="banner info">
           Put the ring on its charger for a second to wake it, then hit <b>Connect ring</b> and
@@ -877,7 +1026,7 @@ export default function App() {
             {granted.map((device) => (
               <div key={device.id} className="device-row">
                 <span className="device-name">{device.name ?? "(unnamed device)"}</span>
-                <button className="btn primary" onClick={() => connect(false, device)}>
+                <button className="btn primary" onClick={() => connect(false, device)} disabled={connecting}>
                   Connect
                 </button>
                 <button
@@ -1213,6 +1362,8 @@ export default function App() {
                 value={hrIntervalMin}
                 onChange={(e) => setHrIntervalMin(Number(e.target.value))}
               >
+                <option value={5}>every 5 min</option>
+                <option value={10}>every 10 min</option>
                 <option value={15}>every 15 min</option>
                 <option value={30}>every 30 min</option>
                 <option value={60}>every hour</option>
@@ -1227,6 +1378,8 @@ export default function App() {
                 onChange={(e) => setSpo2IntervalH(Number(e.target.value))}
               >
                 <option value={0}>off</option>
+                <option value={0.25}>every 15 min</option>
+                <option value={0.5}>every 30 min</option>
                 <option value={1}>every hour</option>
                 <option value={2}>every 2 hours</option>
                 <option value={4}>every 4 hours</option>
@@ -1239,6 +1392,29 @@ export default function App() {
           </div>
         </section>
       )}
+
+      <section className="card">
+        <div className="card-head">
+          <h2>Automatic synchronisation</h2>
+          <span className="card-sub">While app is open</span>
+        </div>
+        <div className="auto-row">
+          <label className="auto-field">Ring sync
+            <select className="auto-select" value={syncInterval} onChange={(e) => setSyncInterval(Number(e.target.value))}>
+              <option value={0}>Off</option><option value={15}>15 min</option><option value={30}>30 min</option><option value={60}>1 hour</option><option value={120}>2 hours</option>
+            </select>
+          </label>
+          <label className="auto-field">Cloud refresh
+            <select className="auto-select" value={cloudInterval} onChange={(e) => setCloudInterval(Number(e.target.value))}>
+              <option value={0}>Off</option><option value={1}>1 min</option><option value={5}>5 min</option><option value={15}>15 min</option>
+            </select>
+          </label>
+          <label><input type="checkbox" checked={syncOnConnect} onChange={(e) => setSyncOnConnect(e.target.checked)} /> Sync on connection</label>
+          <label><input type="checkbox" checked={autoReconnect} onChange={(e) => setAutoReconnect(e.target.checked)} /> Reconnect automatically</label>
+          <label><input type="checkbox" checked={batteryPolling} onChange={(e) => setBatteryPolling(e.target.checked)} /> Battery check every 5 min</label>
+          <span className="auto-note">Bluetooth requires Bluefy in the foreground on iPhone; a sleeping ring may still need waking. 5-minute heart rate depends on ring firmware.</span>
+        </div>
+      </section>
 
       {cloudConfigured && (
         <CloudPanel

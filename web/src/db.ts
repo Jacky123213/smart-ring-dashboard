@@ -52,22 +52,39 @@ function db(): Promise<IDBPDatabase<RingDB>> {
 }
 
 export async function saveStepsDay(day: StepsDay): Promise<void> {
-  await (await db()).put("stepsDays", day);
+  const tx = (await db()).transaction("stepsDays", "readwrite");
+  const old = await tx.store.get(day.date);
+  if (!old || (day.syncedAt >= old.syncedAt && day.totalSteps >= old.totalSteps)) await tx.store.put(day);
+  await tx.done;
 }
 
 export async function saveHrDay(day: HeartRateDay): Promise<void> {
-  await (await db()).put("hrDays", day);
+  const tx = (await db()).transaction("hrDays", "readwrite");
+  const old = await tx.store.get(day.date);
+  if (old && old.intervalMinutes === day.intervalMinutes) {
+    const newer = day.syncedAt >= old.syncedAt ? day : old;
+    const older = newer === day ? old : day;
+    const samples = Array.from({ length: Math.max(newer.samples.length, older.samples.length) }, (_, i) => newer.samples[i] || older.samples[i] || 0);
+    await tx.store.put({ ...newer, samples });
+  } else if (!old || day.syncedAt >= old.syncedAt) await tx.store.put(day);
+  await tx.done;
 }
 
 export async function saveSleepSessions(sessions: SleepSession[]): Promise<void> {
   const tx = (await db()).transaction("sleepSessions", "readwrite");
-  await Promise.all(sessions.map((s) => tx.store.put(s)));
+  for (const s of sessions) {
+    const old = await tx.store.get(s.start);
+    if (!old || (s.syncedAt >= old.syncedAt && s.end >= old.end)) await tx.store.put(s);
+  }
   await tx.done;
 }
 
 export async function saveSpo2Hours(hours: Spo2Hour[]): Promise<void> {
   const tx = (await db()).transaction("spo2Hours", "readwrite");
-  await Promise.all(hours.map((h) => tx.store.put(h)));
+  for (const h of hours) {
+    const old = await tx.store.get(h.ts);
+    await tx.store.put(old ? { ...h, min: Math.min(old.min, h.min), max: Math.max(old.max, h.max) } : h);
+  }
   await tx.done;
 }
 

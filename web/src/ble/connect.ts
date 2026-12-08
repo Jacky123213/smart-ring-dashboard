@@ -62,6 +62,7 @@ function normalizeUuid(uuid: string): string {
 export async function connectRing(
   events: RingEvents,
   device?: BluetoothDevice,
+  onDevice?: (device: BluetoothDevice) => void,
 ): Promise<RingLike> {
   if (typeof navigator === "undefined" || !("bluetooth" in navigator)) {
     throw new Error(
@@ -76,6 +77,7 @@ export async function connectRing(
       optionalServices: OPTIONAL_SERVICES,
     }));
 
+  onDevice?.(target);
   log(events, `Connecting to ${target.name ?? "device"}…`);
 
   // macOS can only connect while the ring is actively advertising, and the
